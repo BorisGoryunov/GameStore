@@ -211,7 +211,7 @@ public class OrderService
                     // Отмечаем ключ как использованный
                     var key = await _dbContext.Set<ProductKey>()
                         .FirstOrDefaultAsync(k => k.Code == code);
-                    
+
                     if (key != null)
                     {
                         key.Status = KeyStatus.Used;
@@ -234,12 +234,12 @@ public class OrderService
 
                 // Проверяем статус у поставщика
                 var status = await _providerService.GetDeliveryStatus(requestId);
-                
+
                 if (status == "delivered")
                 {
                     // Получаем выданный код
                     var code = await _providerService.GetDeliveredCode(requestId);
-                    
+
                     if (!string.IsNullOrEmpty(code))
                     {
                         order.DeliveredCode = code;
@@ -249,7 +249,7 @@ public class OrderService
 
                         var key = await _dbContext.Set<ProductKey>()
                             .FirstOrDefaultAsync(k => k.Code == code);
-                        
+
                         if (key != null)
                         {
                             key.Status = KeyStatus.Used;
@@ -261,7 +261,7 @@ public class OrderService
 
                         _logger.LogInformation("Order {OrderNumber} delivered after timeout check",
                             order.OrderNumber);
-                        
+
                         return true;
                     }
                 }
@@ -285,7 +285,7 @@ public class OrderService
 
                     var key = await _dbContext.Set<ProductKey>()
                         .FirstOrDefaultAsync(k => k.Code == fallbackCode);
-                    
+
                     if (key != null)
                     {
                         key.Status = KeyStatus.Used;

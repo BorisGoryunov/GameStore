@@ -10,18 +10,14 @@ namespace GameStore.App.Services;
 
 public class ProviderService
 {
-    private readonly ProviderA _providerA;
-    private readonly ProviderB _providerB;
+    private readonly HttpClient _providerA;
+    private readonly HttpClient _providerB;
     private readonly ILogger<ProviderService> _logger;
     private readonly AsyncRetryPolicy<ProviderResponse> _retryPolicy;
     private readonly AsyncRetryPolicy<ProviderResponse> _timeoutRetryPolicy;
 
-    public ProviderService(ProviderA providerA,
-        ProviderB providerB,
-        ILogger<ProviderService> logger)
+    public ProviderService(ILogger<ProviderService> logger)
     {
-        _providerA = providerA;
-        _providerB = providerB;
         _logger = logger;
 
         // Политика повторов с экспоненциальным бэкоффом
@@ -68,40 +64,31 @@ public class ProviderService
             // Пытаемся получить код от провайдера A с retry
             var response = await _retryPolicy.ExecuteAsync(async () =>
             {
-                // using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                // var httpResponse = await _providerA.PostAsync(
-                //     "/issue",
-                //     new StringContent(JsonSerializer.Serialize(request)),
-                //     cts.Token);
-                //
-                // if (!httpResponse.IsSuccessStatusCode)
-                // {
-                //     var errorContent = await httpResponse.Content.ReadAsStringAsync(cts.Token);
-                //     return new ProviderResponse
-                //     {
-                //         IsSuccess = false,
-                //         StatusCode = httpResponse.StatusCode,
-                //         Error = errorContent,
-                //         CanRetry = httpResponse.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable
-                //     };
-                // }
-                //
-                // var result = await httpResponse.Content.ReadFromJsonAsync<ProviderResult>(cts.Token);
-                //
-                // return new ProviderResponse
-                // {
-                //     IsSuccess = true,
-                //     Code = result?.Code,
-                //     RequestId = result?.RequestId
-                // };
-
-                var result = await _providerA.Issue(request);
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                var httpResponse = await _providerA.PostAsync(
+                    "/issue",
+                    new StringContent(JsonSerializer.Serialize(request)),
+                    cts.Token);
+                
+                if (!httpResponse.IsSuccessStatusCode)
+                {
+                    var errorContent = await httpResponse.Content.ReadAsStringAsync(cts.Token);
+                    return new ProviderResponse
+                    {
+                        IsSuccess = false,
+                        StatusCode = httpResponse.StatusCode,
+                        Error = errorContent,
+                        CanRetry = httpResponse.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable
+                    };
+                }
+                
+                var result = await httpResponse.Content.ReadFromJsonAsync<ProviderResult>(cts.Token);
                 
                 return new ProviderResponse
                 {
                     IsSuccess = true,
-                    Code = result.Code,
-                    RequestId = result.RequestId
+                    Code = result?.Code,
+                    RequestId = result?.RequestId
                 };
             });
 
@@ -195,18 +182,15 @@ public class ProviderService
     {
         try
         {
-            var response = await _providerA.GetStatus(requestId);
-
-            // var response = await _providerA.GetAsync($"/status/{requestId}");
-            // if (!response.IsSuccessStatusCode)
-            // {
-            //     return "unknown";
-            // }
-            //
-            // var result = await response.Content.ReadFromJsonAsync<StatusResponse>();
-            //
-            // return result?.Status ?? "unknown";
-            return response.Status ?? "unknown";
+            var response = await _providerA.GetAsync($"/status/{requestId}");
+            if (!response.IsSuccessStatusCode)
+            {
+                return "unknown";
+            }
+            
+            var result = await response.Content.ReadFromJsonAsync<StatusResponse>();
+            
+            return result?.Status ?? "unknown";
         }
         catch (Exception ex)
         {
@@ -219,17 +203,15 @@ public class ProviderService
     {
         try
         {
-            var response = await _providerA.GetCode(requestId);
-            // var response = await _providerA.GetAsync($"/code/{requestId}");
-            // if (!response.IsSuccessStatusCode)
-            // {
-            //     return null;
-            // }
-            //
-            // var result = await response.Content.ReadFromJsonAsync<CodeResponse>();
-            //
-            //return result?.Code;
-            return response.Code;
+             var response = await _providerA.GetAsync($"/code/{requestId}");
+             if (!response.IsSuccessStatusCode)
+             {
+                 return null;
+             }
+            
+             var result = await response.Content.ReadFromJsonAsync<CodeResponse>();
+            
+            return result?.Code;
         }
         catch (Exception ex)
         {

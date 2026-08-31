@@ -24,7 +24,7 @@ public class OrdersController : ControllerBase
         try
         {
             var order = await _orderService.CreateOrder(request.Sku);
-            return CreatedAtAction(nameof(CreateOrder), new { id = order.Id }, order);
+            return CreatedAtAction(nameof(GetOrder), new { id = order.Id }, order);
         }
         catch (Exception ex)
         {
