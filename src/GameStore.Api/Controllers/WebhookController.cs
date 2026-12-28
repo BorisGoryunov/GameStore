@@ -21,11 +21,18 @@ public class WebhookController : ControllerBase
     {
         try
         {
+            if (webhook.Status == "failed")
+            {
+                var failedOrder = await _orderService.ProcessPaymentFailed(
+                    webhook.EventId,
+                    webhook.OrderId);
+                return Ok(new { status = "processed", orderId = failedOrder.Id });
+            }
+
             if (webhook.Status != "paid")
             {
-                _logger.LogInformation("Payment webhook status: {Status} for order {OrderId}", 
-                    webhook.Status, webhook.OrderId);
-                return Ok(new { status = "ignored", reason = "Payment failed" });
+                _logger.LogWarning("Unknown payment webhook status {Status}", webhook.Status);
+                return Ok(new { status = "ignored", reason = "Unknown status" });
             }
 
             var order = await _orderService.ProcessPayment(
@@ -42,19 +49,4 @@ public class WebhookController : ControllerBase
             return StatusCode(500, new { error = "Internal server error" });
         }
     }
-}
-
-public class PaymentWebhook
-{
-    public string EventId { get; set; } = string.Empty;
-    
-    public string OrderId { get; set; } = string.Empty;
-    
-    public string Status { get; set; } = string.Empty;
-    
-    public decimal Amount { get; set; }
-    
-    public string Currency { get; set; } = string.Empty;
-    
-    public DateTime CreatedAt { get; set; }
 }
