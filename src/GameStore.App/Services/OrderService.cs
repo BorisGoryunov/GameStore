@@ -157,6 +157,7 @@ public class OrderService
                     KeyType = "webhook",
                     KeyValue = eventId,
                     OrderId = order.Id,
+                    Order = order,
                     ResponseData = "{\"status\":\"processed\"}",
                     CreatedAt = DateTime.UtcNow
                 });
@@ -242,6 +243,7 @@ public class OrderService
                 KeyType = "webhook",
                 KeyValue = eventId,
                 OrderId = order.Id,
+                Order = order,
                 ResponseData = "{\"status\":\"already_processed\"}",
                 CreatedAt = DateTime.UtcNow
             });
@@ -351,6 +353,7 @@ public class OrderService
         var operation = new MoneyOperation
         {
             OrderId = order.Id,
+            Order = order,
             OperationType = operationType,
             Amount = amount,
             Currency = order.Currency,
