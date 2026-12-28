@@ -1,222 +1,83 @@
-using System.Net;
-using System.Net.Http.Json;
-using System.Text.Json;
-using GameStore.App.Models;
 using Microsoft.Extensions.Logging;
-using Polly;
-using Polly.Retry;
 
 namespace GameStore.App.Services;
 
 public class ProviderService
 {
-    private readonly HttpClient _providerA;
-    private readonly HttpClient _providerB;
+    private readonly ProviderA _providerA;
+    private readonly ProviderB _providerB;
     private readonly ILogger<ProviderService> _logger;
-    private readonly AsyncRetryPolicy<ProviderResponse> _retryPolicy;
-    private readonly AsyncRetryPolicy<ProviderResponse> _timeoutRetryPolicy;
 
-    public ProviderService(ILogger<ProviderService> logger)
+    public ProviderService(
+        ProviderA providerA,
+        ProviderB providerB,
+        ILogger<ProviderService> logger)
     {
+        _providerA = providerA;
+        _providerB = providerB;
         _logger = logger;
-
-        // Политика повторов с экспоненциальным бэкоффом
-        _retryPolicy = Policy<ProviderResponse>
-            .Handle<HttpRequestException>()
-            .Or<TimeoutException>()
-            .OrResult(r => r is { IsSuccess: false, CanRetry: true })
-            .WaitAndRetryAsync(
-                3,
-                attempt => TimeSpan.FromSeconds(Math.Pow(2, attempt)),
-                onRetry: (result, timeSpan, retryCount, context) =>
-                {
-                    _logger.LogWarning(
-                        "Provider retry {RetryCount} after {Delay}ms: {Error}",
-                        retryCount,
-                        timeSpan.TotalMilliseconds,
-                        result.Exception?.Message ?? result.Result?.Error);
-                });
-
-        // Специальная политика для таймаутов - проверяем статус
-        _timeoutRetryPolicy = Policy<ProviderResponse>
-            .Handle<TimeoutException>()
-            .RetryAsync(
-                1,
-                onRetry: (exception, retryCount) =>
-                {
-                    _logger.LogWarning(
-                        "Timeout retry {RetryCount}, will check status",
-                        retryCount);
-                });
     }
 
     public async Task<string?> GetDeliverCode(string requestId, string sku, string orderNumber)
     {
-        var request = new ProviderRequest
+        foreach (var provider in new InMemoryProvider[] { _providerA, _providerB })
         {
-            RequestId = requestId,
-            Sku = sku,
-            OrderId = orderNumber
-        };
-
-        try
-        {
-            // Пытаемся получить код от провайдера A с retry
-            var response = await _retryPolicy.ExecuteAsync(async () =>
+            for (var attempt = 1; attempt <= 3; attempt++)
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                var httpResponse = await _providerA.PostAsync(
-                    "/issue",
-                    new StringContent(JsonSerializer.Serialize(request)),
-                    cts.Token);
-                
-                if (!httpResponse.IsSuccessStatusCode)
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try
                 {
-                    var errorContent = await httpResponse.Content.ReadAsStringAsync(cts.Token);
-                    return new ProviderResponse
+                    var response = await provider.IssueAsync(requestId, sku, cts.Token);
+                    if (response.IsSuccess && !string.IsNullOrWhiteSpace(response.Code))
                     {
-                        IsSuccess = false,
-                        StatusCode = httpResponse.StatusCode,
-                        Error = errorContent,
-                        CanRetry = httpResponse.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable
-                    };
+                        return response.Code;
+                    }
                 }
-                
-                var result = await httpResponse.Content.ReadFromJsonAsync<ProviderResult>(cts.Token);
-                
-                return new ProviderResponse
+                catch (TimeoutException)
                 {
-                    IsSuccess = true,
-                    Code = result?.Code,
-                    RequestId = result?.RequestId
-                };
-            });
-
-            if (response.IsSuccess && !string.IsNullOrEmpty(response.Code))
-            {
-                return response.Code;
-            }
-
-            _logger.LogWarning("Provider A failed for {RequestId}: {Error}", requestId, response.Error);
-            return null;
-        }
-        catch (TimeoutException)
-        {
-            _logger.LogWarning("Timeout for {RequestId}, will check status", requestId);
-
-            // Проверяем статус у провайдера
-            var status = await GetDeliveryStatus(requestId);
-            if (status == "delivered")
-            {
-                var code = await GetDeliveredCode(requestId);
-                if (!string.IsNullOrEmpty(code))
-                {
-                    return code;
+                    var existingCode = await provider.GetDeliveredCodeAsync(requestId);
+                    if (!string.IsNullOrWhiteSpace(existingCode))
+                    {
+                        _logger.LogWarning(
+                            "Timeout for {RequestId}; recovered issued code",
+                            requestId);
+                        return existingCode;
+                    }
                 }
-            }
+                catch (ProviderException ex)
+                {
+                    _logger.LogWarning(ex, "Provider failure for {RequestId}", requestId);
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    var existingCode = await provider.GetDeliveredCodeAsync(requestId);
+                    if (!string.IsNullOrWhiteSpace(existingCode))
+                    {
+                        return existingCode;
+                    }
+                }
 
-            throw;
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt));
+            }
         }
+        return null;
     }
 
     public async Task<string?> GetDeliverCodeWithFallback(string requestId, string sku, string orderNumber)
     {
-        var request = new ProviderRequest
-        {
-            RequestId = requestId,
-            Sku = sku,
-            OrderId = orderNumber
-        };
-
-        try
-        {
-            var response = await _retryPolicy.ExecuteAsync(async () =>
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var httpResponse = await _providerB.PostAsync(
-                    "/issue",
-                    new StringContent(JsonSerializer.Serialize(request)),
-                    cts.Token);
-
-                if (!httpResponse.IsSuccessStatusCode)
-                {
-                    var errorContent = await httpResponse.Content.ReadAsStringAsync(cts.Token);
-
-                    return new ProviderResponse
-                    {
-                        IsSuccess = false,
-                        StatusCode = httpResponse.StatusCode,
-                        Error = errorContent,
-                        CanRetry = httpResponse.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable
-                    };
-                }
-
-                var result = await httpResponse.Content.ReadFromJsonAsync<ProviderResult>(cts.Token);
-
-                return new ProviderResponse
-                {
-                    IsSuccess = true,
-                    Code = result?.Code,
-                    RequestId = result?.RequestId
-                };
-            });
-
-            if (response.IsSuccess && !string.IsNullOrEmpty(response.Code))
-            {
-                return response.Code;
-            }
-        }
-        catch (TimeoutException)
-        {
-            _logger.LogError("Fallback provider timeout for {RequestId}", requestId);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Fallback provider failed for {RequestId}", requestId);
-        }
-
-        return null;
+        return await GetDeliverCode(requestId, sku, orderNumber);
     }
 
     public async Task<string> GetDeliveryStatus(string requestId)
     {
-        try
-        {
-            var response = await _providerA.GetAsync($"/status/{requestId}");
-            if (!response.IsSuccessStatusCode)
-            {
-                return "unknown";
-            }
-            
-            var result = await response.Content.ReadFromJsonAsync<StatusResponse>();
-            
-            return result?.Status ?? "unknown";
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to get status for {RequestId}", requestId);
-            return "unknown";
-        }
+        var code = await GetDeliveredCode(requestId);
+        return code is null ? "unknown" : "delivered";
     }
 
     public async Task<string?> GetDeliveredCode(string requestId)
     {
-        try
-        {
-             var response = await _providerA.GetAsync($"/code/{requestId}");
-             if (!response.IsSuccessStatusCode)
-             {
-                 return null;
-             }
-            
-             var result = await response.Content.ReadFromJsonAsync<CodeResponse>();
-            
-            return result?.Code;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to get code for {RequestId}", requestId);
-            return null;
-        }
+        return await _providerA.GetDeliveredCodeAsync(requestId)
+            ?? await _providerB.GetDeliveredCodeAsync(requestId);
     }
 }

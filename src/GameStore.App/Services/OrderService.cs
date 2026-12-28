@@ -1,9 +1,10 @@
-using System.Transactions;
 using GameStore.Data;
 using GameStore.Entities;
 using GameStore.Entities.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
+using System.Collections.Concurrent;
 
 namespace GameStore.App.Services;
 
@@ -12,20 +13,35 @@ public class OrderService
     private readonly AppDbContext _dbContext;
     private readonly ILogger<OrderService> _logger;
     private readonly ProviderService _providerService;
-    private readonly SemaphoreSlim _orderLocks = new SemaphoreSlim(1, 100);
+    private readonly IServiceScopeFactory _scopeFactory;
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> EventLocks = new();
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> OrderLocks = new();
+    private static readonly ConcurrentDictionary<string, (string EventId, decimal Amount, string Currency)> PendingPayments = new();
 
-    public OrderService(AppDbContext dbContext, ILogger<OrderService> logger, ProviderService providerService)
+    public OrderService(
+        AppDbContext dbContext,
+        ILogger<OrderService> logger,
+        ProviderService providerService,
+        IServiceScopeFactory scopeFactory)
     {
         _dbContext = dbContext;
         _logger = logger;
         _providerService = providerService;
+        _scopeFactory = scopeFactory;
     }
 
     public async Task<Order> CreateOrder(string sku)
     {
+        return await CreateOrder(sku, null);
+    }
+
+    public async Task<Order> CreateOrder(string sku, string? orderNumber)
+    {
         var order = new Order
         {
-            OrderNumber = $"ORD-{DateTimeOffset.UtcNow.ToUnixTimeSeconds():x8}-{Random.Shared.Next(1000, 9999)}",
+            OrderNumber = string.IsNullOrWhiteSpace(orderNumber)
+                ? $"ORD-{DateTimeOffset.UtcNow.ToUnixTimeSeconds():x8}-{Random.Shared.Next(1000, 9999)}"
+                : orderNumber,
             Sku = sku,
             Status = OrderStatus.Created,
             Price = GetPriceForSku(sku),
@@ -38,6 +54,10 @@ public class OrderService
         await _dbContext.SaveChangesAsync();
 
         _logger.LogInformation("Order created: {OrderNumber}", order.OrderNumber);
+        if (PendingPayments.TryRemove(order.OrderNumber, out var pending))
+        {
+            await ProcessPayment(pending.EventId, order.OrderNumber, pending.Amount, pending.Currency);
+        }
         return order;
     }
 
@@ -46,78 +66,177 @@ public class OrderService
         return await _dbContext.Set<Order>().FindAsync(orderId);
     }
 
+    public async Task<object> ReconcileAsync()
+    {
+        var candidates = await _dbContext.Set<Order>()
+            .Where(o => o.Status == OrderStatus.Paid ||
+                        o.Status == OrderStatus.Delivering ||
+                        o.Status == OrderStatus.OutOfStock ||
+                        o.Status == OrderStatus.DeliveryFailed)
+            .Select(o => o.Id)
+            .ToListAsync();
+
+        var recovered = 0;
+        foreach (var orderId in candidates)
+        {
+            if (await DeliverOrder(orderId))
+            {
+                recovered++;
+            }
+        }
+
+        return new
+        {
+            checkedOrders = candidates.Count,
+            recoveredOrders = recovered
+        };
+    }
+
     public async Task<Order> ProcessPayment(string eventId, string orderNumber, decimal amount, string currency)
     {
-        var existingKey = await _dbContext.Set<IdempotencyKey>()
-            .Where(x => x.KeyType == "webhook")
-            .Where(x => x.KeyValue == eventId)
-            .FirstOrDefaultAsync();
-
-        if (existingKey is not null)
+        var eventLock = EventLocks.GetOrAdd(eventId, _ => new SemaphoreSlim(1, 1));
+        await eventLock.WaitAsync();
+        try
         {
-            _logger.LogWarning("Duplicate webhook {EventId} ignored", eventId);
+            var existingKey = await _dbContext.Set<IdempotencyKey>()
+                .AsNoTracking()
+                .FirstOrDefaultAsync(x => x.KeyType == "webhook" && x.KeyValue == eventId);
 
-            var existingOrder = await _dbContext.Set<Order>()
-                .FirstOrDefaultAsync(x => x.OrderNumber == orderNumber);
-
-            return existingOrder ?? throw new InvalidOperationException("Order not found");
-        }
-
-        using var scope = new TransactionScope(TransactionScopeOption.Required, new TransactionOptions
+            if (existingKey is not null)
             {
-                IsolationLevel = IsolationLevel.Serializable,
-                Timeout = TimeSpan.FromSeconds(30)
-            },
-            TransactionScopeAsyncFlowOption.Enabled);
+                var existingOrder = await _dbContext.Set<Order>()
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(x => x.Id == existingKey.OrderId);
+                if (existingOrder is not null)
+                {
+                    _logger.LogInformation("Duplicate webhook {EventId} ignored", eventId);
+                    return existingOrder;
+                }
+            }
 
-        var order = await _dbContext.Set<Order>()
-            .FirstOrDefaultAsync(o => o.OrderNumber == orderNumber);
+            var order = await _dbContext.Set<Order>()
+                .FirstOrDefaultAsync(o => o.OrderNumber == orderNumber);
 
-        if (order == null)
-        {
-            throw new InvalidOperationException($"Order {orderNumber} not found");
-        }
+            if (order is null)
+            {
+                PendingPayments[orderNumber] = (eventId, amount, currency);
+                _logger.LogInformation(
+                    "Payment webhook for unknown order {OrderNumber} stored for replay",
+                    orderNumber);
+                return new Order
+                {
+                    Id = 0,
+                    OrderNumber = orderNumber,
+                    Sku = "",
+                    Currency = currency,
+                    Status = OrderStatus.Paid,
+                    Price = amount,
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedAt = DateTime.UtcNow
+                };
+            }
 
-        // Проверяем финальные статусы
-        if (order.Status is OrderStatus.Delivered or OrderStatus.PaymentFailed)
-        {
-            _logger.LogWarning("Order {OrderNumber} already in final state {Status}", orderNumber, order.Status);
+            if (order.Status is OrderStatus.Delivered or OrderStatus.PaymentFailed)
+            {
+                await AddWebhookIdempotencyKey(order, eventId);
+                return order;
+            }
+
+            if (order.Status == OrderStatus.Created)
+            {
+                if (amount != order.Price || currency != order.Currency)
+                {
+                    throw new InvalidOperationException("Webhook amount or currency does not match the order");
+                }
+
+                order.Status = OrderStatus.Paid;
+                order.Version++;
+                order.UpdatedAt = DateTime.UtcNow;
+                await _dbContext.AddAsync(new IdempotencyKey
+                {
+                    KeyType = "webhook",
+                    KeyValue = eventId,
+                    OrderId = order.Id,
+                    ResponseData = "{\"status\":\"processed\"}",
+                    CreatedAt = DateTime.UtcNow
+                });
+                await RecordMoneyOperation(order, "payment_received", amount);
+                await _dbContext.SaveChangesAsync();
+                _logger.LogInformation("Payment processed for order {OrderNumber}", orderNumber);
+            }
+            else
+            {
+                await AddWebhookIdempotencyKey(order, eventId);
+            }
+
+            if (order.Status is OrderStatus.Paid or OrderStatus.OutOfStock or OrderStatus.DeliveryFailed)
+            {
+                _ = Task.Run(async () =>
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var service = scope.ServiceProvider.GetRequiredService<OrderService>();
+                    await service.DeliverOrder(order.Id);
+                });
+            }
             return order;
         }
-
-        // Оптимистичная блокировка: проверяем версию
-        //var currentVersion = order.Version;
-
-        if (order.Status == OrderStatus.Created)
+        finally
         {
-            order.Status = OrderStatus.Paid;
-            order.Version++;
-            order.UpdatedAt = DateTime.UtcNow;
-
-            // Сохраняем запись идемпотентности
-            await _dbContext.AddAsync(new IdempotencyKey
-            {
-                KeyType = "webhook",
-                KeyValue = eventId,
-                OrderId = order.Id,
-                ResponseData = "{\"status\":\"processed\"}",
-                CreatedAt = DateTime.UtcNow
-            });
-
-            // Записываем денежную операцию
-            await RecordMoneyOperation(order, "payment_received", amount);
-
-            await _dbContext.SaveChangesAsync();
-            scope.Complete();
-
-            _logger.LogInformation("Payment processed for order {OrderNumber}", orderNumber);
-
-            // Запускаем выдачу в фоновом режиме (не блокируем вебхук)
-            _ = Task.Run(async () => await DeliverOrder(order.Id));
+            eventLock.Release();
         }
-        else if (order.Status is OrderStatus.Paid or OrderStatus.Delivering)
+    }
+
+    public async Task<Order> ProcessPaymentFailed(string eventId, string orderNumber)
+    {
+        var eventLock = EventLocks.GetOrAdd(eventId, _ => new SemaphoreSlim(1, 1));
+        await eventLock.WaitAsync();
+        try
         {
-            // Заказ уже оплачен, просто подтверждаем идемпотентность
+            var existingKey = await _dbContext.Set<IdempotencyKey>()
+                .AsNoTracking()
+                .FirstOrDefaultAsync(x => x.KeyType == "webhook" && x.KeyValue == eventId);
+            if (existingKey is not null)
+            {
+                return await _dbContext.Set<Order>().AsNoTracking()
+                    .FirstAsync(x => x.Id == existingKey.OrderId);
+            }
+
+            var order = await _dbContext.Set<Order>()
+                .FirstOrDefaultAsync(x => x.OrderNumber == orderNumber);
+            if (order is null)
+            {
+                return new Order
+                {
+                    Id = 0,
+                    OrderNumber = orderNumber,
+                    Sku = "",
+                    Currency = "RUB",
+                    Status = OrderStatus.PaymentFailed,
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedAt = DateTime.UtcNow
+                };
+            }
+
+            order.Status = OrderStatus.PaymentFailed;
+            order.UpdatedAt = DateTime.UtcNow;
+            order.Version++;
+            await AddWebhookIdempotencyKey(order, eventId);
+            await _dbContext.SaveChangesAsync();
+            return order;
+        }
+        finally
+        {
+            eventLock.Release();
+        }
+    }
+
+    private async Task AddWebhookIdempotencyKey(Order order, string eventId)
+    {
+        var exists = await _dbContext.Set<IdempotencyKey>()
+            .AsNoTracking()
+            .AnyAsync(x => x.KeyType == "webhook" && x.KeyValue == eventId);
+        if (!exists)
+        {
             await _dbContext.AddAsync(new IdempotencyKey
             {
                 KeyType = "webhook",
@@ -127,209 +246,98 @@ public class OrderService
                 CreatedAt = DateTime.UtcNow
             });
             await _dbContext.SaveChangesAsync();
-            scope.Complete();
         }
-        else if (order.Status is OrderStatus.OutOfStock or OrderStatus.DeliveryFailed)
-        {
-            // Для восстановимых статусов - пробуем выдать снова
-            _ = Task.Run(async () => await DeliverOrder(order.Id));
-        }
-
-        return order;
     }
 
-    private async Task<bool> DeliverOrder(int orderId)
+    public async Task<bool> DeliverOrder(int orderId)
     {
-        // Используем lock по order_id для предотвращения параллельной выдачи
-        var lockKey = $"deliver_{orderId}";
-        var lockTaken = false;
-
+        var orderLock = OrderLocks.GetOrAdd(orderId, _ => new SemaphoreSlim(1, 1));
+        await orderLock.WaitAsync();
         try
         {
-            await _orderLocks.WaitAsync(TimeSpan.FromSeconds(5));
-            lockTaken = true;
-
-            using var scope = new TransactionScope(
-                TransactionScopeOption.Required,
-                new TransactionOptions
-                {
-                    IsolationLevel = IsolationLevel.ReadCommitted,
-                    Timeout = TimeSpan.FromSeconds(60)
-                },
-                TransactionScopeAsyncFlowOption.Enabled
-            );
-
             var order = await _dbContext.Set<Order>()
                 .FirstOrDefaultAsync(o => o.Id == orderId);
-
             if (order == null)
             {
                 _logger.LogError("Order {OrderId} not found", orderId);
                 return false;
             }
-
-            // Проверяем, не финальный ли статус
             if (order.Status == OrderStatus.Delivered)
             {
-                _logger.LogWarning("Order {OrderNumber} already delivered", order.OrderNumber);
                 return true;
             }
-
             if (order.Status != OrderStatus.Paid &&
                 order.Status != OrderStatus.OutOfStock &&
                 order.Status != OrderStatus.DeliveryFailed)
             {
-                _logger.LogWarning("Order {OrderNumber} not in deliverable state: {Status}",
-                    order.OrderNumber, order.Status);
                 return false;
             }
 
-            // Обновляем статус на Delivering
             order.Status = OrderStatus.Delivering;
             order.Version++;
             order.UpdatedAt = DateTime.UtcNow;
             await _dbContext.SaveChangesAsync();
 
-            // Пытаемся получить код у поставщика
-            var requestId = $"req_{order.OrderNumber}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
-
-            try
+            var requestId = $"req_{order.OrderNumber}-1";
+            var code = await _providerService.GetDeliverCode(requestId, order.Sku, order.OrderNumber);
+            if (string.IsNullOrWhiteSpace(code))
             {
-                var code = await _providerService.GetDeliverCode(
-                    requestId,
-                    order.Sku,
-                    order.OrderNumber);
-
-                if (!string.IsNullOrEmpty(code))
-                {
-                    // Успешно получили код
-                    order.DeliveredCode = code;
-                    order.Status = OrderStatus.Delivered;
-                    order.Version++;
-                    order.UpdatedAt = DateTime.UtcNow;
-
-                    // Отмечаем ключ как использованный
-                    var key = await _dbContext.Set<ProductKey>()
-                        .FirstOrDefaultAsync(k => k.Code == code);
-
-                    if (key != null)
-                    {
-                        key.Status = KeyStatus.Used;
-                        key.ReservedOrderId = order.Id;
-                    }
-
-                    await _dbContext.SaveChangesAsync();
-                    scope.Complete();
-
-                    _logger.LogInformation("Order {OrderNumber} delivered with code: {Code}",
-                        order.OrderNumber, code);
-                    return true;
-                }
-            }
-            catch (TimeoutException)
-            {
-                // Таймаут - поставщик мог успеть выдать код
-                _logger.LogWarning("Timeout for order {OrderNumber}, checking if code was issued",
-                    order.OrderNumber);
-
-                // Проверяем статус у поставщика
-                var status = await _providerService.GetDeliveryStatus(requestId);
-
-                if (status == "delivered")
-                {
-                    // Получаем выданный код
-                    var code = await _providerService.GetDeliveredCode(requestId);
-
-                    if (!string.IsNullOrEmpty(code))
-                    {
-                        order.DeliveredCode = code;
-                        order.Status = OrderStatus.Delivered;
-                        order.Version++;
-                        order.UpdatedAt = DateTime.UtcNow;
-
-                        var key = await _dbContext.Set<ProductKey>()
-                            .FirstOrDefaultAsync(k => k.Code == code);
-
-                        if (key != null)
-                        {
-                            key.Status = KeyStatus.Used;
-                            key.ReservedOrderId = order.Id;
-                        }
-
-                        await _dbContext.SaveChangesAsync();
-                        scope.Complete();
-
-                        _logger.LogInformation("Order {OrderNumber} delivered after timeout check",
-                            order.OrderNumber);
-
-                        return true;
-                    }
-                }
-
-                // Действительно таймаут, но код не выдан - пробуем fallback
-                _logger.LogWarning("Provider timeout for order {OrderNumber}, trying fallback",
-                    order.OrderNumber);
-
-                // Пробуем fallback
-                var fallbackCode = await _providerService.GetDeliverCodeWithFallback(
-                    requestId,
-                    order.Sku,
-                    order.OrderNumber);
-
-                if (!string.IsNullOrEmpty(fallbackCode))
-                {
-                    order.DeliveredCode = fallbackCode;
-                    order.Status = OrderStatus.Delivered;
-                    order.Version++;
-                    order.UpdatedAt = DateTime.UtcNow;
-
-                    var key = await _dbContext.Set<ProductKey>()
-                        .FirstOrDefaultAsync(k => k.Code == fallbackCode);
-
-                    if (key != null)
-                    {
-                        key.Status = KeyStatus.Used;
-                        key.ReservedOrderId = order.Id;
-                    }
-
-                    await _dbContext.SaveChangesAsync();
-                    scope.Complete();
-                    return true;
-                }
-            }
-            catch (ProviderException ex) when (ex.IsOutOfStock)
-            {
-                // Нет в наличии
-                order.Status = OrderStatus.OutOfStock;
-                order.Version++;
-                order.UpdatedAt = DateTime.UtcNow;
-                await _dbContext.SaveChangesAsync();
-                scope.Complete();
-
-                _logger.LogWarning("Out of stock for order {OrderNumber}", order.OrderNumber);
-                return false;
-            }
-            catch (Exception ex)
-            {
-                // Другие ошибки
                 order.Status = OrderStatus.DeliveryFailed;
-                order.Version++;
                 order.UpdatedAt = DateTime.UtcNow;
+                order.Version++;
                 await _dbContext.SaveChangesAsync();
-                scope.Complete();
-
-                _logger.LogError(ex, "Delivery failed for order {OrderNumber}", order.OrderNumber);
                 return false;
             }
 
+            var key = await _dbContext.Set<ProductKey>()
+                .FirstOrDefaultAsync(k => k.Code == code &&
+                                          k.Status == KeyStatus.Available);
+            if (key is null)
+            {
+                var alreadyUsed = await _dbContext.Set<ProductKey>()
+                    .FirstOrDefaultAsync(k => k.Code == code &&
+                                              k.Status == KeyStatus.Used &&
+                                              k.ReservedOrderId == order.Id);
+                if (alreadyUsed is null)
+                {
+                    order.Status = OrderStatus.OutOfStock;
+                    order.UpdatedAt = DateTime.UtcNow;
+                    order.Version++;
+                    await _dbContext.SaveChangesAsync();
+                    return false;
+                }
+                key = alreadyUsed;
+            }
+            else
+            {
+                key.Status = KeyStatus.Used;
+                key.ReservedOrderId = order.Id;
+            }
+
+            order.DeliveredCode = key.Code;
+            order.Status = OrderStatus.Delivered;
+            order.UpdatedAt = DateTime.UtcNow;
+            order.Version++;
+            await _dbContext.SaveChangesAsync();
+            _logger.LogInformation("Order {OrderNumber} delivered with code {Code}", order.OrderNumber, key.Code);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Delivery failed for order {OrderId}", orderId);
+            var order = await _dbContext.Set<Order>().FirstOrDefaultAsync(o => o.Id == orderId);
+            if (order is not null && order.Status == OrderStatus.Delivering)
+            {
+                order.Status = OrderStatus.DeliveryFailed;
+                order.UpdatedAt = DateTime.UtcNow;
+                order.Version++;
+                await _dbContext.SaveChangesAsync();
+            }
             return false;
         }
         finally
         {
-            if (lockTaken)
-            {
-                _orderLocks.Release();
-            }
+            orderLock.Release();
         }
     }
 

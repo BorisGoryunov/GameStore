@@ -23,7 +23,7 @@ public class OrdersController : ControllerBase
     {
         try
         {
-            var order = await _orderService.CreateOrder(request.Sku);
+            var order = await _orderService.CreateOrder(request.Sku, request.OrderNumber);
             return CreatedAtAction(nameof(GetOrder), new { id = order.Id }, order);
         }
         catch (Exception ex)
@@ -43,9 +43,17 @@ public class OrdersController : ControllerBase
         }
         return Ok(order);
     }
+
+    [HttpPost("reconcile")]
+    public async Task<IActionResult> Reconcile()
+    {
+        var result = await _orderService.ReconcileAsync();
+        return Ok(result);
+    }
 }
 
 public class CreateOrderRequest
 {
     public string Sku { get; set; } = string.Empty;
+    public string? OrderNumber { get; set; }
 }

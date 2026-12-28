@@ -1,9 +1,9 @@
 namespace GameStore.App.Services;
 
-public class ProviderB
+public sealed class ProviderB : InMemoryProvider
 {
-    public async Task<string?> GetDeliveredCode(string requestId)
+    public ProviderB(Microsoft.Extensions.Logging.ILogger<ProviderB> logger)
+        : base("B", logger)
     {
-        return await Task.FromResult("Code BBB");
     }
 }
