@@ -13,6 +13,23 @@ Swagger is available at `http://localhost:5096/swagger`.
 
 Without a `Default` PostgreSQL connection string, the API uses an in-memory database and seeds a test key pool.
 
+## Dockerized k6 test
+
+The Compose setup runs PostgreSQL, the API, and k6 in containers. Docker Compose is the only local prerequisite; the database uses temporary storage and is reset when the stack is removed.
+
+Run the test from a clean database:
+
+```bash
+docker compose down
+docker compose run --rm k6
+```
+
+The test sends 50 concurrent duplicate payment webhooks for one order, checks the responses, and waits for delivery. The API is also available at `http://localhost:5080/swagger` while the Compose services are running. Stop the services and discard the test database with:
+
+```bash
+docker compose down
+```
+
 ## API
 
 Create an order:
